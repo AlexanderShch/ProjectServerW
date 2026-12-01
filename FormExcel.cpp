@@ -94,8 +94,10 @@ static double ChartValue(System::Data::DataRow^ row, String^ column)
 	return Double::IsInfinity(value) ? Double::NaN : value;
 }
 
+// Фильтр диаграммы скрывает ряд, сохраняя его данные и возможность включить его в Excel.
 static void AddExcelLine(Excel::SeriesCollection^ seriesCollection, Excel::Range^ xRange,
-	Excel::Range^ yRange, String^ name, Color color, bool secondary, double weight, int plotOrder = 0)
+	Excel::Range^ yRange, String^ name, Color color, bool secondary, double weight, int plotOrder = 0,
+	bool initiallyHidden = false)
 {
 	Excel::Series^ series = seriesCollection->NewSeries();
 	try {
@@ -106,18 +108,19 @@ static void AddExcelLine(Excel::SeriesCollection^ seriesCollection, Excel::Range
 		series->Format->Line->ForeColor->RGB = ColorTranslator::ToOle(color);
 		series->Format->Line->Weight = static_cast<float>(weight);
 		if (plotOrder > 0) series->PlotOrder = plotOrder;
+		if (initiallyHidden) series->IsFiltered = true;
 	}
 	finally { Marshal::ReleaseComObject(series); }
 }
 
 static void AddExcelSourceLine(Excel::SeriesCollection^ lines, Excel::Range^ xRange,
 	Excel::Worksheet^ source, System::Data::DataTable^ table, String^ column,
-	String^ name, Color color, bool secondary, double weight)
+	String^ name, Color color, bool secondary, double weight, bool initiallyHidden = false)
 {
 	const int index = table->Columns->IndexOf(column);
 	if (index < 0) return;
 	Excel::Range^ range = source->Range[source->Cells[2, index + 1], source->Cells[table->Rows->Count + 1, index + 1]];
-	try { AddExcelLine(lines, xRange, range, name, color, secondary, weight); }
+	try { AddExcelLine(lines, xRange, range, name, color, secondary, weight, 0, initiallyHidden); }
 	finally { Marshal::ReleaseComObject(range); }
 }
 
@@ -435,10 +438,15 @@ static void BuildExcelCharts(Excel::Worksheet^ source, System::Data::DataTable^ 
 				chart->DisplayBlanksAs = Excel::XlDisplayBlanksAs::xlNotPlotted;
 				lines = safe_cast<Excel::SeriesCollection^>(chart->SeriesCollection(missing));
 				if (!pid) {
-					auto columns = gcnew cli::array<String^>{"T0","T1","T2","T3","T4","T5","_H0","_H1","_H2","_H3","H0","H1","H2","_Inj","T_filt_4"};
+					// В одной группе осей Excel рисует поздние ряды поверх ранних.
+					// У ТЭНов уровни включения 8, 7, 5, 4. Сырые Т продукта идут поверх всех ТЭНов.
+					auto columns = gcnew cli::array<String^>{
+						"T0","T1","T2","T5","_H3","_H2","_H1","_H0","_Inj","T_filt_4","T3","T4","H0","H1","H2"
+					};
 					for each (String^ col in columns)
 						AddExcelSourceLine(lines,xRange,source,table,col,GetExcelChartSeriesName(col),
-							ColorTranslator::FromOle(GetExcelSeriesColorOle(col)),col=="H0"||col=="H1"||col=="H2",1.8);
+							ColorTranslator::FromOle(GetExcelSeriesColorOle(col)),col=="H0"||col=="H1"||col=="H2",1.8,
+							col=="_Inj"||col=="T_filt_4");
 					if (table->Columns->Contains("H0") || table->Columns->Contains("H1") || table->Columns->Contains("H2")) {
 						Excel::Axis^ right = ExcelValueAxis(chart,true);
 						try { right->MinimumScale=0; right->MaximumScale=100; SetExcelAxisTitle(right,L"Влажность, %"); }

@@ -407,6 +407,52 @@ static class LogSessionIsolationTests
                     }
                 }
             });
+            Test("Deferred telemetry resumes after process reply or 300 ms timeout", delegate {
+                // Используем настоящий TCP-канал формы и оба способа освобождения обмена.
+                foreach (bool reply in new[] { true, false }) using (var f = NewForm()) {
+                    var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+                    using (var client = new TcpClient()) {
+                        client.Connect((IPEndPoint)listener.LocalEndpoint);
+                        using (var controller = listener.AcceptTcpClient()) {
+                            listener.Stop(); controller.ReceiveTimeout = 2000;
+                            var connection = new object();
+                            Call(f, "AttachClientSocket", SocketHandle(client), connection);
+                            Set(f, "startupSequenceCompleted", true); Set(f, "firstDataReceived", true);
+                            var timer = (System.Windows.Forms.Timer)Get(f, "sendStateTimer");
+                            timer.Interval = 10000; timer.Start();
+                            Call(f, "OnSendStateTimerTick", null, EventArgs.Empty);
+                            Equal((byte)8, ReadCommand(controller.GetStream())[1]);
+                            var payload = new byte[61]; payload[0] = 100; payload[2] = 7;
+                            payload[9] = 4; payload[16] = 1; payload[44] = 0x40; payload[60] = 2;
+                            var plain = Response(3, 8, payload);
+                            Equal(true, Call(f, "AcceptControllerPacket", Tagged(f, plain), connection));
+                            Equal(true, Call(f, "PrepareTelemetryAck", connection, true));
+                            Call(f, "AddDataToTableThreadSafe", plain, plain.Length, 8866, Get(f, "clientSocket"), connection);
+                            Equal((byte)15, ReadCommand(controller.GetStream())[1]);
+                            Call(f, "OnSendStateTimerTick", null, EventArgs.Empty);
+                            Equal(true, Get(f, "telemetryRequestDeferred"));
+                            Equal(false, controller.GetStream().DataAvailable);
+                            if (reply) {
+                                var values = new byte[113]; Array.Copy(BitConverter.GetBytes(42.0f), values, 4);
+                                Equal(true, Call(f, "AcceptControllerPacket", Tagged(f, Response(3, 15, values)), connection));
+                                Application.DoEvents(); // Исполняем BeginInvoke от принятого ответа.
+                            } else {
+                                var watch = System.Diagnostics.Stopwatch.StartNew();
+                                Equal(true, Call(f, "WaitControllerExchange", 600));
+                                if (watch.ElapsedMilliseconds > 550) throw new Exception("Process log timeout exceeds 300 ms budget");
+                                Call(f, "OnExchangeTimer", null, EventArgs.Empty);
+                            }
+                            Equal((byte)8, ReadCommand(controller.GetStream())[1]);
+                            Equal(false, Get(f, "telemetryRequestDeferred"));
+                            Call(f, "SendDeferredTelemetry");
+                            Equal(false, controller.GetStream().DataAvailable); // Повторного SEND_STATE нет.
+                            if (reply) Equal(42.0f, Table(f).Rows[0]["T_filt_0"]);
+                            timer.Stop();
+                            Set(f, "clientSocket", UInt64.MaxValue);
+                        }
+                    }
+                }
+            });
             Test("Request IDs reject same-command stale replies; process log is a separate correlated request", delegate {
                 using (var f = NewForm()) {
                     var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();

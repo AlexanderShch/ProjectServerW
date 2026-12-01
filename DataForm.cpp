@@ -3563,7 +3563,8 @@ void ProjectServerW::DataForm::OnSendStateTimerTick(System::Object^ sender, Syst
     try {
         // Не начинаем новый цикл телеметрии между DATA_OK и ожидаемым логом:
         // иначе очередной pendingRow заменит строку, ради которой ждём диагностику.
-        // Потеря лога задержит опрос максимум на одноразовый таймаут 1 с.
+        // Пропущенный тик повторяем после ответа или тайм-аута, не дожидаясь нового периода.
+        telemetryRequestDeferred = true;
         if (!InvokeRequired) DrainProcessLogResponse();
         if (sensorDiagInProgress || !WaitControllerExchange(0)) return;
         // Единый обмен выше включает ответы событий и обе части телеметрии.
@@ -3609,7 +3610,10 @@ void ProjectServerW::DataForm::OnSendStateTimerTick(System::Object^ sender, Syst
                 if (!commandLength) return;
                 const bool sent = SocketTransport::SendAll(socket, reinterpret_cast<const char*>(buffer),
                     static_cast<int>(commandLength));
-                if (sent) telemetryRequestTime = DateTime::Now;
+                if (sent) {
+                    telemetryRequestTime = DateTime::Now;
+                    telemetryRequestDeferred = false;
+                }
                 if (!sent)
                     GlobalLogger::LogMessage("Warning: SEND_STATE send failed");
             }

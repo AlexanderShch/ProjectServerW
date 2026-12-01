@@ -239,6 +239,8 @@ namespace ProjectServerW {
             void DrainProcessLogResponse();
             void BeginControllerExchange(const ::Command& cmd, System::Object^ connection, int timeoutMs);
             void OnExchangeTimer(System::Object^ sender, System::EventArgs^ e);
+            bool telemetryRequestDeferred = false; // Один отложенный опрос независимо от числа пропущенных тиков.
+            void SendDeferredTelemetry();
             System::Windows::Forms::Timer^ exchangeTimer;
             DateTime telemetryRequestTime;
             bool WaitControllerExchange(int budgetMs);

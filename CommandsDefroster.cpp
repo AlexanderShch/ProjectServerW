@@ -72,7 +72,10 @@ bool ProjectServerW::DataForm::SendCommand(const Command& cmd, String^ commandNa
             System::Threading::Monitor::Enter(sendGate);
             try {
                 if (GetCommandConnection(socket) != connection) return false;
-                BeginControllerExchange(cmd, connection, 1000);
+                // Лог должен освободить канал до следующего секундного опроса.
+                const int timeoutMs = cmd.commandType == CmdType::REQUEST &&
+                    cmd.commandCode == CmdRequest::GET_PROCESS_LOG ? 300 : 1000;
+                BeginControllerExchange(cmd, connection, timeoutMs);
                 commandLength = BuildRequestBuffer(cmd, exchangeRequestId, buffer, sizeof(buffer));
                 if (!commandLength) return false;
                 bytesSent = SocketTransport::SendAll(socket, reinterpret_cast<const char*>(buffer),
@@ -1608,6 +1611,9 @@ bool ProjectServerW::DataForm::AcceptControllerPacket(cli::array<Byte>^ packet, 
         exchangeCode = -1;
         exchangePhase = 0;
         exchangeReady->Set();
+        // Продолжение выполняется в UI, где можно сначала дописать лог в его строку.
+        if (IsHandleCreated && !IsDisposed && !Disposing)
+            BeginInvoke(gcnew MethodInvoker(this, &DataForm::SendDeferredTelemetry));
         return true;
     } finally { System::Threading::Monitor::Exit(exchangeGate); }
 }
@@ -1626,7 +1632,19 @@ bool ProjectServerW::DataForm::PrepareTelemetryAck(Object^ connection, bool acce
 }
 
 void ProjectServerW::DataForm::OnExchangeTimer(Object^, EventArgs^) {
-    WaitControllerExchange(0);
+    // Проверка раз в 100 мс обслуживает также тайм-аут, когда ответа вообще нет.
+    if (WaitControllerExchange(0)) SendDeferredTelemetry();
+}
+
+// Повторяет только действительно пропущенный опрос, сохраняя один запрос в работе.
+void ProjectServerW::DataForm::SendDeferredTelemetry() {
+    if (!telemetryRequestDeferred) return;
+    if (isFormClosingNow || IsDisposed || Disposing || sendStateTimer == nullptr ||
+        !sendStateTimer->Enabled || !startupSequenceCompleted || ClientSocket == INVALID_SOCKET) {
+        telemetryRequestDeferred = false;
+        return;
+    }
+    OnSendStateTimerTick(nullptr, EventArgs::Empty);
 }
 
 void ProjectServerW::DataForm::HandleBackgroundResponse(cli::array<Byte>^ packet, System::UInt64 socket, Object^ connection) {
