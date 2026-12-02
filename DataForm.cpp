@@ -1,4 +1,4 @@
-#include "CycleTelemetry.h"
+﻿#include "CycleTelemetry.h"
 #include "DataForm.h"
 #include "Chart.h"
 #include "FormExcel.h"
@@ -517,8 +517,8 @@ void ProjectServerW::DataForm::AttachClientSocket(SOCKET socket, System::Object^
         System::Threading::Monitor::Enter(exchangeGate);
         try {
             exchangeCode = -1;
-            exchangeReady->Set();
         } finally { System::Threading::Monitor::Exit(exchangeGate); }
+        CancelControllerRequests();
         commandConnection = connection;
         ClientSocket = socket;
     }
@@ -532,6 +532,7 @@ void ProjectServerW::DataForm::DetachClientSocket(SOCKET socket)
     System::Threading::Monitor::Enter(socketStateGate);
     try {
         if (ClientSocket == socket) {
+            CancelControllerRequests();
             commandConnection = nullptr;
             ClientSocket = INVALID_SOCKET;
         }
@@ -659,6 +660,7 @@ bool ProjectServerW::DataForm::StartExcelExportThread(bool isEmergency, int firs
         if (endDataCapturePending && exportEndData)
             firstRowIndex = Math::Max(firstRowIndex, completedCycleRowCount);
         System::Data::DataTable^ snapshot = nullptr;
+        auto snapshotRows = gcnew System::Collections::Generic::Dictionary<DataRow^, DataRow^>();
         System::Threading::Monitor::Enter(dataTableSync);
         try {
             if (firstRowIndex >= 0) {
@@ -667,6 +669,9 @@ bool ProjectServerW::DataForm::StartExcelExportThread(bool isEmergency, int firs
                     snapshot->ImportRow(dataTable->Rows[i]);
             }
             else snapshot = dataTable->Copy();
+            const int sourceStart = Math::Max(0, firstRowIndex);
+            for (int i = 0; i < snapshot->Rows->Count; ++i)
+                snapshotRows->Add(dataTable->Rows[sourceStart + i], snapshot->Rows[i]);
         }
         finally {
             System::Threading::Monitor::Exit(dataTableSync);
@@ -677,26 +682,12 @@ bool ProjectServerW::DataForm::StartExcelExportThread(bool isEmergency, int firs
             snapshot->Rows->RemoveAt(snapshot->Rows->Count - 1);
         }
 
-        // Перед выгрузкой в Excel обновляем аварийные флаги с контроллера (если соединение доступно).
-        // Это гарантирует, что лист «АВАРИЯ» содержит актуальное состояние на момент завершения цикла.
-        try {
-            if (!isFormClosingNow && ClientSocket != INVALID_SOCKET) {
-                AlarmFlagsPayload flags{};
-                if (GetAlarmFlags(&flags)) {
-                    PopulateEquipmentAlarmGrid(flags.deviceAlarmFlags, flags.sensorAlarmFlags);
-                }
-                else {
-                    GlobalLogger::LogMessage("Предупреждение: GET_ALARM_FLAGS перед экспортом в Excel не выполнен, используется текущий снимок таблицы аварий");
-                }
-            }
-        }
-        catch (Exception^ ex) {
-            GlobalLogger::LogMessage("Предупреждение: не удалось обновить флаги аварий перед экспортом в Excel: " + ex->Message);
-        }
+        auto job = gcnew FormExcel::ExcelExportJob();
+        job->tableSnapshot = snapshot;
+        RegisterProcessLogExports(job, snapshotRows);
 
         // Создаём задачу экспорта данных в EXCEL
-        ProjectServerW::FormExcel::ExcelExportJob^ job = gcnew ProjectServerW::FormExcel::ExcelExportJob();
-        job->tableSnapshot = snapshot;
+        // Задание уже связано с ожидаемыми ответами до чтения аварийных флагов.
         job->filePrefix = exportEndData ? "EndData" : "WorkData";
 
         // Снимок параметров для листа «Параметры»
@@ -716,8 +707,30 @@ bool ProjectServerW::DataForm::StartExcelExportThread(bool isEmergency, int firs
         job->completesCycle = exportingCompletedCycle;
         job->sessionId = exportSessionId;
 
+        // Перед выгрузкой в Excel обновляем аварийные флаги с контроллера (если соединение доступно).
+        // Это гарантирует, что лист «АВАРИЯ» содержит актуальное состояние на момент завершения цикла.
+        try {
+            if (!isFormClosingNow && ClientSocket != INVALID_SOCKET) {
+                AlarmFlagsPayload flags{};
+                if (GetAlarmFlags(&flags)) {
+                    if (!IsDisposed && !Disposing) {
+                        PopulateEquipmentAlarmGrid(flags.deviceAlarmFlags, flags.sensorAlarmFlags);
+                        job->equipmentAlarms = BuildEquipmentAlarmDataTableForExcel();
+                    }
+                }
+                else {
+                    GlobalLogger::LogMessage("Предупреждение: GET_ALARM_FLAGS перед экспортом в Excel не выполнен, используется текущий снимок таблицы аварий");
+                }
+            }
+        }
+        catch (Exception^ ex) {
+            GlobalLogger::LogMessage("Предупреждение: не удалось обновить флаги аварий перед экспортом в Excel: " + ex->Message);
+        }
+
         // Помещаем задачу в очередь экспорта данных в EXCEL
-        ProjectServerW::FormExcel::EnqueueExport(job);
+        job->readyToExport = true;
+        if (job->pendingProcessResponses == 0) ProjectServerW::FormExcel::EnqueueExport(job);
+        else GlobalLogger::LogMessage(String::Format(L"Информация: экспорт {0} ожидает ответы параметров процесса: {1}", job->filePrefix, job->pendingProcessResponses));
 
         // Выводим сообщение в лог
         if (isEmergency) {
@@ -1834,6 +1847,19 @@ void ProjectServerW::DataForm::OnPostResetInitTimerTick(System::Object^ sender, 
 * Эта функция — потокобезопасный входной шлюз для добавления телеметрии в таблицу формы.
 * По сути: это “обёртка” между фоновым приёмом данных и UI-таблицей, чтобы данные добавлялись корректно и без гонок потоков.
 */
+// ID передаётся вместе с кадром через UI-очередь, а не берётся из последнего отправленного запроса.
+void ProjectServerW::DataForm::DeliverTelemetry(cli::array<Byte>^ packet, int size, int port,
+    UInt64 socket, Object^ connection, UInt64 requestId) {
+    if (GetCommandConnection(static_cast<SOCKET>(socket)) != connection) {
+        LogDiscardedPacket("telemetry from inactive connection before UI delivery", ClientIP, packet);
+        return;
+    }
+    // Два разных запроса могут вернуть один и тот же такт МК. Их строки всё равно самостоятельны.
+    FlushPendingLogRow();
+    telemetrySampleId = requestId;
+    AddDataToTableThreadSafe(packet, size, port, socket, connection);
+}
+
 void ProjectServerW::DataForm::AddDataToTableThreadSafe(cli::array<System::Byte>^ buffer, int size, int port, System::UInt64 sourceSocket, System::Object^ connection) {
     const SOCKET currentSocket = static_cast<SOCKET>(sourceSocket);
     if (connection == nullptr || GetCommandConnection(currentSocket) != connection) {
@@ -1920,6 +1946,11 @@ void ProjectServerW::DataForm::AppendControlLogFromConnection(cli::array<System:
 }
 
 void ProjectServerW::DataForm::AppendControlLogToDataRow(cli::array<System::Byte>^ packet, int size) {
+    AppendControlLogToRow(packet, size, nullptr, true);
+}
+
+// Обновляем именно строку контекста запроса. Поздний лог не затрагивает pendingRow другого отсчёта.
+void ProjectServerW::DataForm::AppendControlLogToRow(cli::array<Byte>^ packet, int size, DataRow^ target, bool updateState) {
     const int expectedPayloadSize = (int)sizeof(ControlLogPayload_t);   // Ожидаемый размер полезной нагрузки
     // Входной массив содержит: [Type][Cmd][Status][DataLen][Data...][CRC16]
     const int minPacketSize = 4 + 89 + 2;   // accept legacy prefix as well as extended log
@@ -1940,8 +1971,10 @@ void ProjectServerW::DataForm::AppendControlLogToDataRow(cli::array<System::Byte
     const uint8_t* raw = reinterpret_cast<const uint8_t*>(pinned);   // Преобразуем массив байт в строку
     ControlLogPayload_t pl = {};
     memcpy(&pl, raw + 4, dataLenByte); // strict 89/105/109/113 above; missing extension stays absent in table
-    lastFishCold_C = pl.fishCold_C;   // Сохраняем последнее значение параметра fishCold_C
-    lastFishCold_C_Valid = true;   // Устанавливаем флаг валидности последнего значения параметра fishCold_C
+    if (updateState) {
+        lastFishCold_C = pl.fishCold_C;
+        lastFishCold_C_Valid = true;
+    }
 
     // Дополняем накопленную строку телеметрии (pendingRow) параметрами лога; при _Wrk=1 добавляем строку в таблицу.
     // Входим в синхронизатор таблицы
@@ -1953,10 +1986,13 @@ void ProjectServerW::DataForm::AppendControlLogToDataRow(cli::array<System::Byte
             return;
         }
         // Получаем строку для обновления
-        DataRow^ rowToUpdate = pendingRow;
-        const bool shouldAddToTable = pendingRowWrkBit;   // Флаг добавления строки в таблицу
-        pendingRow = nullptr;   // Сбрасываем строку, освобождаем для новой строки
-        pendingRowWrkBit = false;   // Сбрасываем флаг добавления строки в таблицу
+        DataRow^ rowToUpdate = target == nullptr ? pendingRow : target;
+        const bool ownsPending = rowToUpdate == pendingRow;
+        const bool shouldAddToTable = ownsPending && pendingRowWrkBit;
+        if (ownsPending) {
+            pendingRow = nullptr;
+            pendingRowWrkBit = false;
+        }
 
         if (rowToUpdate == nullptr) {   // Если строка для обновления не существует
             // Лог пришёл без телеметрии: создаём строку только с логом.
@@ -2004,7 +2040,7 @@ void ProjectServerW::DataForm::AppendControlLogToDataRow(cli::array<System::Byte
             rowToUpdate["PID_FF"] = DBNull::Value;
             rowToUpdate["PID_waterDuty"] = DBNull::Value;
         }
-        UpdatePlateauStateFromLog(rowToUpdate);
+        if (updateState) UpdatePlateauStateFromLog(rowToUpdate);
 
         // Если флаг добавления строки в таблицу установлен, добавляем строку в таблицу
         if (shouldAddToTable) {
@@ -3328,6 +3364,8 @@ void ProjectServerW::DataForm::InitializeBitFieldNames(gcroot<cli::array<cli::ar
 System::Void ProjectServerW::DataForm::DataForm_FormClosing(System::Object^ sender, System::Windows::Forms::FormClosingEventArgs^ e) {
     try {
         isFormClosingNow = true;
+        CancelControllerRequests();
+        DrainProcessLogResponse();
         timerEndData->Stop();
         if (endDataCaptureActive || endDataCapturePending) FinishEndDataCapture(DateTime::Now);
         CancelSensorDiagPoll();
@@ -3566,7 +3604,7 @@ void ProjectServerW::DataForm::OnSendStateTimerTick(System::Object^ sender, Syst
         // Пропущенный тик повторяем после ответа или тайм-аута, не дожидаясь нового периода.
         telemetryRequestDeferred = true;
         if (!InvokeRequired) DrainProcessLogResponse();
-        if (sensorDiagInProgress || !WaitControllerExchange(0)) return;
+        if (synchronousCommandWaitDepth > 0 || sensorDiagInProgress || !WaitControllerExchange(0)) return;
         // Единый обмен выше включает ответы событий и обе части телеметрии.
         if (ClientSocket == INVALID_SOCKET)
             return;
@@ -3605,7 +3643,7 @@ void ProjectServerW::DataForm::OnSendStateTimerTick(System::Object^ sender, Syst
             System::Threading::Monitor::Enter(sendGate);
             try {
                 if (GetCommandConnection(socket) != connection) return;
-                BeginControllerExchange(cmd, connection, 1000);
+                BeginControllerExchange(cmd, connection);
                 commandLength = BuildRequestBuffer(cmd, exchangeRequestId, buffer, sizeof(buffer));
                 if (!commandLength) return;
                 const bool sent = SocketTransport::SendAll(socket, reinterpret_cast<const char*>(buffer),

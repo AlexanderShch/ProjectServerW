@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #include "SServer.h" // Provides SOCKET and DataForm declarations via existing include chain
 
@@ -45,7 +45,7 @@ namespace ProjectServerW {
 		static void WorkerLoop();
 		static System::Object^ GetOrCreateSendGate(System::IntPtr socketKey);
 		static System::Object^ GetOrCreateReceivingGate(System::IntPtr socketKey);
-		static bool TrySendTelemetryAck(SOCKET socket, uint8_t code, DataForm^ form, System::Object^ connection);
+		static bool TrySendTelemetryAck(SOCKET socket, uint8_t code, DataForm^ form, System::Object^ connection, System::UInt64 requestId);
 		static bool ValidateTelemetryCrc(const uint8_t* data, int size);
 
 	public:

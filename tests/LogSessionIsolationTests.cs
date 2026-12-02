@@ -1,4 +1,4 @@
-// Runs the real C++/CLI session methods with the Excel worker paused before dequeue.
+﻿// Runs the real C++/CLI session methods with the Excel worker paused before dequeue.
 // No controller, Excel application, visible window, or two-hour wait is required.
 using System;
 using System.Collections;
@@ -407,122 +407,104 @@ static class LogSessionIsolationTests
                     }
                 }
             });
-            Test("Deferred telemetry resumes after process reply or 300 ms timeout", delegate {
-                // Используем настоящий TCP-канал формы и оба способа освобождения обмена.
-                foreach (bool reply in new[] { true, false }) using (var f = NewForm()) {
-                    var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
-                    using (var client = new TcpClient()) {
-                        client.Connect((IPEndPoint)listener.LocalEndpoint);
-                        using (var controller = listener.AcceptTcpClient()) {
-                            listener.Stop(); controller.ReceiveTimeout = 2000;
-                            var connection = new object();
-                            Call(f, "AttachClientSocket", SocketHandle(client), connection);
-                            Set(f, "startupSequenceCompleted", true); Set(f, "firstDataReceived", true);
-                            var timer = (System.Windows.Forms.Timer)Get(f, "sendStateTimer");
-                            timer.Interval = 10000; timer.Start();
-                            Call(f, "OnSendStateTimerTick", null, EventArgs.Empty);
-                            Equal((byte)8, ReadCommand(controller.GetStream())[1]);
-                            var payload = new byte[61]; payload[0] = 100; payload[2] = 7;
-                            payload[9] = 4; payload[16] = 1; payload[44] = 0x40; payload[60] = 2;
-                            var plain = Response(3, 8, payload);
-                            Equal(true, Call(f, "AcceptControllerPacket", Tagged(f, plain), connection));
-                            Equal(true, Call(f, "PrepareTelemetryAck", connection, true));
-                            Call(f, "AddDataToTableThreadSafe", plain, plain.Length, 8866, Get(f, "clientSocket"), connection);
-                            Equal((byte)15, ReadCommand(controller.GetStream())[1]);
-                            Call(f, "OnSendStateTimerTick", null, EventArgs.Empty);
-                            Equal(true, Get(f, "telemetryRequestDeferred"));
-                            Equal(false, controller.GetStream().DataAvailable);
-                            if (reply) {
-                                var values = new byte[113]; Array.Copy(BitConverter.GetBytes(42.0f), values, 4);
-                                Equal(true, Call(f, "AcceptControllerPacket", Tagged(f, Response(3, 15, values)), connection));
-                                Application.DoEvents(); // Исполняем BeginInvoke от принятого ответа.
-                            } else {
-                                var watch = System.Diagnostics.Stopwatch.StartNew();
-                                Equal(true, Call(f, "WaitControllerExchange", 600));
-                                if (watch.ElapsedMilliseconds > 550) throw new Exception("Process log timeout exceeds 300 ms budget");
-                                Call(f, "OnExchangeTimer", null, EventArgs.Empty);
-                            }
-                            Equal((byte)8, ReadCommand(controller.GetStream())[1]);
-                            Equal(false, Get(f, "telemetryRequestDeferred"));
-                            Call(f, "SendDeferredTelemetry");
-                            Equal(false, controller.GetStream().DataAvailable); // Повторного SEND_STATE нет.
-                            if (reply) Equal(42.0f, Table(f).Rows[0]["T_filt_0"]);
-                            timer.Stop();
-                            Set(f, "clientSocket", UInt64.MaxValue);
-                        }
-                    }
-                }
-            });
-            Test("Request IDs reject same-command stale replies; process log is a separate correlated request", delegate {
+            Test("Delayed process logs survive new polls, reversed replies and export of an old session", delegate {
                 using (var f = NewForm()) {
                     var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
                     using (var client = new TcpClient()) {
                         client.Connect((IPEndPoint)listener.LocalEndpoint);
                         using (var controller = listener.AcceptTcpClient()) {
                             listener.Stop(); controller.ReceiveTimeout = 2000;
-                            var connection = new object();
+                            var stream = controller.GetStream(); var connection = new object();
                             Call(f, "AttachClientSocket", SocketHandle(client), connection);
                             Set(f, "startupSequenceCompleted", true); Set(f, "firstDataReceived", true);
-                            Call(f, "OnSendStateTimerTick", null, EventArgs.Empty);
-                            Equal((byte)8, ReadCommand(controller.GetStream())[1]);
-                            var firstId = (ulong)Get(f, "exchangeRequestId");
-                            var payload = new byte[61]; payload[0] = 100; payload[2] = 7;
-                            payload[9] = 4; payload[16] = 1; payload[44] = 0x40; payload[60] = 2;
-                            var plain = Response(3, 8, payload); var wire = Tagged(f, plain);
-                            Equal(false, Call(f, "AcceptControllerPacket", plain, connection)); // No legacy downgrade.
-                            Equal(true, Call(f, "AcceptControllerPacket", wire, connection));
-                            Equal(true, Call(f, "PrepareTelemetryAck", connection, true));
-                            Equal(true, Call(f, "WaitControllerExchange", 0)); // No unsolicited second response.
-                            Call(f, "AddDataToTableThreadSafe", plain, plain.Length, 8866, Get(f,"clientSocket"), connection);
-                            var request = ReadCommand(controller.GetStream()); Equal((byte)15, request[1]);
-                            Equal(firstId, BitConverter.ToUInt64(request, 3));
-                            var processId = (ulong)Get(f, "exchangeRequestId");
-                            if (firstId == processId) throw new Exception("Reused request ID");
-                            Equal(false, Call(f, "AcceptControllerPacket", wire, connection));
-                            Equal(false, Call(f, "AcceptControllerPacket", Tagged(f, Response(3, 15, new byte[112])), connection));
-                            var logPath = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "log.txt");
-                            using (var logStream = new System.IO.FileStream(logPath, System.IO.FileMode.Open,
-                                System.IO.FileAccess.Read, System.IO.FileShare.ReadWrite))
-                            using (var logReader = new System.IO.StreamReader(logStream)) {
-                                var log = logReader.ReadToEnd();
-                                if (!log.Contains("unexpected GET_PROCESS_LOG payload length (actual=112, expected=113)") ||
-                                    !log.Contains("Type=0x03, Code=0x0F, Status=0x00, DataLen=120, requestId=" + processId.ToString("X16")))
-                                    throw new Exception("Rejected process response is missing identifying fields in log.txt");
-                            }
-                            Equal(false, Call(f, "WaitControllerExchange", 0));
-                            var values = new byte[113]; Array.Copy(BitConverter.GetBytes(42.0f), values, 4);
-                            EnqueueResponse(f, Response(3, 15, values));
+                            Func<int, ulong> sample = delegate(int second) {
+                                Call(f, "OnSendStateTimerTick", null, EventArgs.Empty);
+                                Equal((byte)8, ReadCommand(stream)[1]);
+                                ulong id = (ulong)Get(f, "exchangeRequestId");
+                                var payload = new byte[61]; Array.Copy(BitConverter.GetBytes((ushort)second), payload, 2);
+                                payload[2] = 7; payload[9] = 4; payload[16] = 1; payload[44] = 0x40; payload[60] = 2;
+                                var plain = Response(3, 8, payload);
+                                Equal(true, Call(f, "AcceptControllerPacket", Tagged(f, plain, id), connection));
+                                Equal(true, Call(f, "PrepareTelemetryAckForRequest", connection, true, id));
+                                Call(f, "DeliverTelemetry", plain, plain.Length, 8866, Get(f, "clientSocket"), connection, id);
+                                var request = ReadCommand(stream); Equal((byte)15, request[1]);
+                                Equal(id, BitConverter.ToUInt64(request, 3));
+                                return (ulong)Get(f, "exchangeRequestId");
+                            };
+                            Func<ulong, float, byte[]> process = delegate(ulong id, float marker) {
+                                var values = new byte[113]; Array.Copy(BitConverter.GetBytes(marker), values, 4);
+                                return Tagged(f, Response(3, 15, values), id);
+                            };
+                            ulong first = sample(100);
+                            var corrupt = process(first, 1); corrupt[corrupt.Length - 1] ^= 1;
+                            Equal(false, Call(f, "AcceptControllerPacket", corrupt, connection));
+                            Equal(false, Call(f, "AcceptControllerPacket", process(first + 100000, 1), connection));
+                            Equal(false, Call(f, "AcceptControllerPacket", Tagged(f, Response(3, 9, new byte[4]), first), connection));
+                            Thread.Sleep(1200); // Превышаем оба прежних срока ожидания, 300 и 1000 мс.
+                            Equal(true, Call(f, "WaitControllerExchange", 0));
+                            ulong secondId = sample(110);
+                            var secondReply = process(secondId, 43);
+                            Equal(true, Call(f, "AcceptControllerPacket", secondReply, connection));
                             Call(f, "DrainProcessLogResponse");
-                            Equal(1, Table(f).Rows.Count); Equal(42.0f, Table(f).Rows[0]["T_filt_0"]);
-                            Equal(false, Call(f,"AcceptControllerPacket",Tagged(f,Response(0,1,values)),connection));
-                            Call(f, "OnSendStateTimerTick", null, EventArgs.Empty); ReadCommand(controller.GetStream());
-                            Equal(false, Call(f, "AcceptControllerPacket", wire, connection)); // Same code, previous ID.
-                            Equal(false, Call(f, "WaitControllerExchange", 0));
-                            Equal(true, Call(f, "WaitControllerExchange", 1200));
-                            Equal(false, Call(f, "AcceptControllerPacket", Tagged(f,plain), connection)); // Expired current ID.
-                            Call(f, "OnSendStateTimerTick", null, EventArgs.Empty); ReadCommand(controller.GetStream());
-                            payload[0] = 101; plain = Response(3,8,payload);
-                            Equal(true, Call(f,"AcceptControllerPacket",Tagged(f,plain),connection));
-                            Equal(true, Call(f,"PrepareTelemetryAck",connection,true));
-                            Call(f,"AddDataToTableThreadSafe",plain,plain.Length,8866,Get(f,"clientSocket"),connection);
-                            Equal((byte)15,ReadCommand(controller.GetStream())[1]);
-                            Equal(false,Call(f,"AcceptControllerPacket",Tagged(f,Response(3,15,values),processId),connection));
-                            Equal(1,Table(f).Rows.Count);
-                            Array.Copy(BitConverter.GetBytes(43.0f),values,4);
-                            EnqueueResponse(f,Response(3,15,values)); Call(f,"DrainProcessLogResponse");
-                            Equal(2,Table(f).Rows.Count); Equal(43.0f,Table(f).Rows[1]["T_filt_0"]);
-                            Call(f,"OnSendStateTimerTick",null,EventArgs.Empty); ReadCommand(controller.GetStream());
-                            payload[0]=102;payload[44]=0;payload[60]=0;plain=Response(3,8,payload);
-                            Equal(true,Call(f,"AcceptControllerPacket",Tagged(f,plain),connection));
-                            Equal(true,Call(f,"PrepareTelemetryAck",connection,true));
-                            Call(f,"AddDataToTableThreadSafe",plain,plain.Length,8866,Get(f,"clientSocket"),connection);
-                            Equal(false,controller.GetStream().DataAvailable); // No process request in idle mode.
-
+                            Equal(true, Call(f, "AcceptControllerPacket", process(first, 42), connection));
+                            Call(f, "DrainProcessLogResponse");
+                            Equal(2, Table(f).Rows.Count);
+                            Equal(42.0f, Table(f).Rows[0]["T_filt_0"]); Equal(43.0f, Table(f).Rows[1]["T_filt_0"]);
+                            Equal(false, Call(f, "AcceptControllerPacket", secondReply, connection));
+                            ulong third = sample(120);
+                            // Экспорт ждёт незаполненный лог. Новая сессия получает отдельные строки.
+                            Set(f, "isFormClosingNow", true); // Исключаем отдельное чтение аварий перед экспортом.
+                            Equal(true, Call(f, "QueueCompletedCycle", epoch.AddMinutes(10), -1, false));
+                            Equal(0, Jobs().Count);
+                            Call(f, "PrepareNewLogSession", epoch.AddMinutes(11));
+                            Row(f, "new", false);
+                            Equal(true, Call(f, "AcceptControllerPacket", process(third, 44), connection));
+                            Call(f, "DrainProcessLogResponse");
+                            object work = null;
+                            foreach (object job in Jobs()) if ((string)Get(job, "filePrefix") == "WorkData") work = job;
+                            if (work == null) throw new Exception("Completed WorkData was not released");
+                            var snapshot = (DataTable)Get(work, "tableSnapshot");
+                            Equal(3, snapshot.Rows.Count); Equal(44.0f, snapshot.Rows[2]["T_filt_0"]);
+                            Equal("new", Table(f).Rows[Table(f).Rows.Count - 1]["RealTime"]);
+                            Equal(DBNull.Value, Table(f).Rows[Table(f).Rows.Count - 1]["T_filt_0"]);
+                            Set(f, "clientSocket", UInt64.MaxValue);
                         }
                     }
                 }
             });
-            Test("Event reply releases parameter request without UI pumping or mixing replies", delegate {
+            Test("Missing command response remains pending until disconnect and the UI stays responsive", delegate {
+                using (var f = NewForm()) {
+                    var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+                    using (var client = new TcpClient()) {
+                        client.Connect((IPEndPoint)listener.LocalEndpoint);
+                        using (var controller = listener.AcceptTcpClient()) {
+                            listener.Stop(); controller.ReceiveTimeout = 2000;
+                            ulong socket = SocketHandle(client);
+                            Call(f, "AttachClientSocket", socket, new object());
+                            bool uiTicked = false;
+                            using (var timer = new System.Windows.Forms.Timer()) {
+                                timer.Interval = 50; timer.Tick += delegate { uiTicked = true; }; timer.Start();
+                                Exception peerError = null;
+                                var peer = new Thread(delegate() {
+                                    try {
+                                        Equal((byte)2, ReadCommand(controller.GetStream())[1]);
+                                        Thread.Sleep(1200);
+                                        Equal(1, ((IDictionary)Get(f, "controllerRequests")).Count);
+                                    } catch (Exception ex) { peerError = ex; }
+                                    finally { Call(f, "DetachClientSocket", socket); }
+                                });
+                                peer.IsBackground = true; peer.Start();
+                                Equal(false, Call(f, "SendVersionRequest"));
+                                if (!peer.Join(3000)) throw new Exception("Disconnect did not release command wait");
+                                if (peerError != null) throw peerError;
+                                Equal(true, uiTicked);
+                                Equal(0, ((IDictionary)Get(f, "controllerRequests")).Count);
+                            }
+                        }
+                    }
+                }
+            });
+            Test("Event reply releases parameter request without mixing replies", delegate {
                 using (var f = NewForm()) {
                     var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
                     using (var client = new TcpClient()) {
@@ -535,13 +517,13 @@ static class LogSessionIsolationTests
                             Call(f, "PollButtonEvents", null, EventArgs.Empty);
                             var stream = controller.GetStream(); var request = ReadCommand(stream);
                             Equal((byte)13, request[1]);
+                            ulong eventId = (ulong)Get(f, "exchangeRequestId");
                             Exception peerError = null;
                             var peer = new Thread(delegate() {
                                 try {
                                     Thread.Sleep(120);
-                                    Equal(false, stream.DataAvailable); // No parameter request before event reply.
-                                    EnqueueResponse(f, Response(3, 13, new byte[25]));
                                     request = ReadCommand(stream); Equal((byte)7, request[1]); Equal((byte)7, request[3]);
+                                    EnqueueResponse(f, Tagged(f, Response(3, 13, new byte[25]), eventId));
                                     float[] values = { 1, .18f, .003f, 60, 30, 10, .6f, .3f, 15, .2f, .02f, .0002f, 0, 10, 15, 90, 1, .14285714f, 1, 1 };
                                     DeferredResponse(f, Group7(values));
                                 } catch (Exception ex) { peerError = ex; }
@@ -557,10 +539,10 @@ static class LogSessionIsolationTests
                             request = ReadCommand(stream); Equal((byte)13, request[1]);
                             var corrupt = Tagged(f, Response(3, 13, new byte[25])); corrupt[5] ^= 1;
                             EnqueueResponse(f, corrupt);
-                            Equal(false, Call(f, "WaitControllerExchange", 0));
-                            var timeout = System.Diagnostics.Stopwatch.StartNew();
-                            Equal(true, Call(f, "WaitControllerExchange", 1100));
-                            if (timeout.ElapsedMilliseconds > 1300) throw new Exception("Unbounded diagnostic wait");
+                            Equal(true, Call(f, "WaitControllerExchange", 0));
+                            Equal(1, ((IDictionary)Get(f, "controllerRequests")).Count);
+                            Call(f, "DetachClientSocket", SocketHandle(client));
+                            Equal(0, ((IDictionary)Get(f, "controllerRequests")).Count);
 
                         }
                     }
@@ -577,7 +559,7 @@ static class LogSessionIsolationTests
                 Set(f, "startupSequenceCompleted", true); Set(f, "lastSensorDiagTime", DateTime.Now.AddMinutes(-5));
                 Call(f, "ScheduleSensorDiagPoll"); Equal(false, Get(f, "sensorDiagInProgress"));
             });
-            Test("Startup tolerates a delayed version and a stray group 5 response, even when group 7 times out", delegate {
+            Test("Startup accepts delayed version and group 7 without expiring their requests", delegate {
                 using (var form = NewForm()) {
                     var listener = new TcpListener(IPAddress.Loopback, 0);
                     listener.Start();
@@ -609,10 +591,10 @@ static class LogSessionIsolationTests
                                     }
                                     command = ReadCommand(stream);
                                     Equal((byte)3, command[0]); Equal((byte)7, command[1]); Equal((byte)7, command[3]);
-                                    var wait = System.Diagnostics.Stopwatch.StartNew();
+                                    Thread.Sleep(1200);
+                                    float[] values = { 1, .18f, .003f, 60, 30, 10, .6f, .3f, 15, .2f, .02f, .0002f, 0, 10, 15, 90, 1, .14285714f, 1, 1 };
+                                    EnqueueResponse(form, Group7(values));
                                     command = ReadCommand(stream);
-                                    if (wait.ElapsedMilliseconds > 1000)
-                                        throw new Exception("Group 7 delayed SET_INTERVAL by " + wait.ElapsedMilliseconds + " ms");
                                     Equal((byte)2, command[0]); Equal((byte)2, command[1]);
                                     EnqueueResponse(form, Response(2, 2, new byte[0]));
                                 } catch (Exception ex) { peerError = ex; }
@@ -625,7 +607,7 @@ static class LogSessionIsolationTests
                                 if (peerError != null) throw peerError;
                                 Equal(true, started);
                                 Equal(true, Get(form, "startupSequenceCompleted"));
-                                Equal(0, ((DataGridView)Get(form, "plateauSettingsGrid")).Rows.Count);
+                                Equal(19, ((DataGridView)Get(form, "plateauSettingsGrid")).Rows.Count);
                             } finally { Set(form, "clientSocket", UInt64.MaxValue); }
                         }
                     }

@@ -1,4 +1,4 @@
-#include "DataForm.h"
+﻿#include "DataForm.h"
 #include "Commands.h"
 #include "PacketQueueProcessor.h"
 #include "ReceivedPacketLog.h"
@@ -72,10 +72,7 @@ bool ProjectServerW::DataForm::SendCommand(const Command& cmd, String^ commandNa
             System::Threading::Monitor::Enter(sendGate);
             try {
                 if (GetCommandConnection(socket) != connection) return false;
-                // Лог должен освободить канал до следующего секундного опроса.
-                const int timeoutMs = cmd.commandType == CmdType::REQUEST &&
-                    cmd.commandCode == CmdRequest::GET_PROCESS_LOG ? 300 : 1000;
-                BeginControllerExchange(cmd, connection, timeoutMs);
+                BeginControllerExchange(cmd, connection);
                 commandLength = BuildRequestBuffer(cmd, exchangeRequestId, buffer, sizeof(buffer));
                 if (!commandLength) return false;
                 bytesSent = SocketTransport::SendAll(socket, reinterpret_cast<const char*>(buffer),
@@ -96,6 +93,7 @@ bool ProjectServerW::DataForm::SendCommand(const Command& cmd, String^ commandNa
                 MessageBox::Show(errorMsg);
             }
             GlobalLogger::LogMessage("Error: " + errorMsg);
+            shutdown(socket, SD_BOTH); // Частично переданный кадр завершает соединение и его ожидания.
             return false;
         }
         else if (bytesSent == commandLength) {
@@ -418,71 +416,9 @@ bool ProjectServerW::DataForm::GetDefrostParam(uint8_t groupId, uint8_t paramId,
     return ParseDefrostParamResponse(response, nullptr, nullptr, outValue);
 }
 
-// Группа 7 необязательна на старых прошивках. Один бюджет покрывает весь
-// обмен, включая TCP-отправку. Если линия занята, текущую попытку пропускаем.
+// Чтение параметров использует тот же реестр ID, что и остальные команды.
 bool ProjectServerW::DataForm::RequestPlateauGroup(const Command& cmd, CommandResponse& response) {
-    using System::Threading::Monitor;
-    constexpr ULONGLONG budgetMs = 950; // запас до 1 с на округление таймеров Windows
-    const ULONGLONG deadline = GetTickCount64() + budgetMs;
-    const SOCKET socket = clientSocket;
-    if (socket == INVALID_SOCKET || !Monitor::TryEnter(commandPipelineGate)) return false;
-    try {
-        if (!WaitControllerExchange(static_cast<int>(budgetMs))) return false;
-        Object^ connection = GetCommandConnection(socket);
-        if (connection == nullptr) return false;
-        uint8_t buffer[MAX_COMMAND_SIZE];
-        int length = static_cast<int>(BuildCommandBuffer(cmd, buffer, sizeof(buffer)));
-        if (length == 0) return false;
-        Object^ receiveGate = PacketQueueProcessor::GetReceivingGate(socket);
-        Object^ sendGate = PacketQueueProcessor::GetSendGate(socket);
-        if (!Monitor::TryEnter(receiveGate)) return false;
-        try {
-            if (!Monitor::TryEnter(sendGate)) return false;
-            try {
-                if (GetCommandConnection(socket) != connection) return false;
-                DWORD originalTimeout = 0;
-                int optionSize = sizeof(originalTimeout);
-                if (getsockopt(socket, SOL_SOCKET, SO_SNDTIMEO,
-                    reinterpret_cast<char*>(&originalTimeout), &optionSize) == SOCKET_ERROR) return false;
-
-                BeginControllerExchange(cmd, connection, static_cast<int>(deadline - GetTickCount64()));
-                length = static_cast<int>(BuildRequestBuffer(cmd, exchangeRequestId, buffer, sizeof(buffer)));
-                if (!length) return false;
-                int sentTotal = 0;
-                while (sentTotal < length) {
-                    const ULONGLONG now = GetTickCount64();
-                    if (now >= deadline) break;
-                    const DWORD timeout = static_cast<DWORD>(deadline - now);
-                    if (setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO,
-                        reinterpret_cast<const char*>(&timeout), sizeof(timeout)) == SOCKET_ERROR) break;
-                    const int sent = send(socket, reinterpret_cast<const char*>(buffer) + sentTotal, length - sentTotal, 0);
-                    if (sent <= 0) break;
-                    sentTotal += sent;
-                }
-                const bool restored = setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO,
-                    reinterpret_cast<const char*>(&originalTimeout), sizeof(originalTimeout)) != SOCKET_ERROR;
-                // Незавершённый кадр нельзя продолжить кадром следующей команды.
-                if (!restored || (sentTotal > 0 && sentTotal < length)) shutdown(socket, SD_BOTH);
-                if (!restored || sentTotal != length) return false;
-            } finally { Monitor::Exit(sendGate); }
-        } finally { Monitor::Exit(receiveGate); }
-
-        while (GetCommandConnection(socket) == connection) {
-            const ULONGLONG now = GetTickCount64();
-            if (now >= deadline) break;
-            CommandResponse candidate{};
-            cli::array<System::Byte>^ rawCandidate = nullptr;
-            if (!ReceiveResponse(candidate, socket, connection, static_cast<int>(deadline - now), rawCandidate)) continue;
-            if (GetTickCount64() >= deadline) break;
-            if (candidate.commandType != cmd.commandType || candidate.commandCode != cmd.commandCode) continue;
-            if (candidate.status != CmdStatus::OK) return false;
-            // Поздний ответ группы 5/6 имеет тот же код команды, но другую группу.
-            if (!MatchesDefrostGroupResponse(cmd, candidate)) continue;
-            response = candidate;
-            return true;
-        }
-    } finally { Monitor::Exit(commandPipelineGate); }
-    return false;
+    return SendCommandAndWaitResponse(cmd, response, "GET_DEFROST_GROUP");
 }
 
 bool ProjectServerW::DataForm::GetDefrostGroup(uint8_t groupId, uint8_t page, uint8_t* outData, uint8_t outCapacity, uint8_t* outLength) {
@@ -1174,80 +1110,14 @@ bool ProjectServerW::DataForm::SendCommandAndWaitResponse(
                 return false;
             }
 
-            // Ждём ответ с совпадающим Type/Code. Кадры из очереди, не относящиеся к текущей команде (в т.ч. запоздалые
-            // ответы после таймаута предыдущей сессии), отбрасываются с логом — в очередь не возвращаются.
-            // Таймаут ожидания ответа на команду.
-            // Для GET_DEFROST_GROUP нужен больший таймаут из-за объёма ответа.
-            const int defaultTimeoutMs = 1000;
-            const bool isGetDefrostGroup =
-                (cmd.commandType == CmdType::REQUEST && cmd.commandCode == CmdRequest::GET_DEFROST_GROUP);
-            const bool isGetAlarmFlags =
-                (cmd.commandType == CmdType::REQUEST && cmd.commandCode == CmdRequest::GET_ALARM_FLAGS);
-            const bool isSetDefrostGroup =
-                (cmd.commandType == CmdType::CONFIGURATION && cmd.commandCode == CmdConfig::SET_DEFROST_GROUP);
-            // ACK после синхронной записи EEPROM (~130 байт по I2C) — 100 мс мало.
-            const bool isLoadDefrostDefaults =
-                (cmd.commandType == CmdType::CONFIGURATION && cmd.commandCode == CmdConfig::LOAD_DEFROST_DEFAULTS);
-            const bool isProgControl = (cmd.commandType == CmdType::PROG_CONTROL);
-            // Фоновый ежеминутный запрос: разбирает и логирует вызывающий, общий ProcessResponse не нужен.
-            const bool isSensorDiag =
-                (cmd.commandType == CmdType::REQUEST && (cmd.commandCode == CmdRequest::GET_SENSOR_DIAG || IsEventCommand(cmd.commandCode)));
-            // На переподключении GET_VERSION и SET_INTERVAL проходят через тот же мост,
-            // что и запросы параметров. Даём им тот же бюджет ответа.
-            const bool isStartupCommand =
-                (cmd.commandType == CmdType::REQUEST && cmd.commandCode == CmdRequest::GET_VERSION) ||
-                (cmd.commandType == CmdType::CONFIGURATION && cmd.commandCode == CmdConfig::SET_INTERVAL);
-            const int totalTimeoutMs =
-                (isStartupCommand || isGetDefrostGroup || isGetAlarmFlags || isSetDefrostGroup || isLoadDefrostDefaults || isSensorDiag) ? 1000 :
-                (isProgControl ? 1000 : defaultTimeoutMs);
-            const ULONGLONG deadline = GetTickCount64() + totalTimeoutMs;
-            while (true) {
-                if (GetCommandConnection(socket) != connection) {
-                    GlobalLogger::LogMessage("Предупреждение: Соединение сменилось во время ожидания ответа на " + commandName);
-                    return false;
-                }
-                const ULONGLONG now = GetTickCount64();
-                if (now >= deadline) {
-                    response.status = CmdStatus::TIMEOUT;
-                    GlobalLogger::LogMessage(String::Format(   // Логируем ошибку
-                        "Ошибка: Не получен ответ от контроллера (Type=0x{0:X2}, Code=0x{1:X2}, timeoutMs={2})",
-                        cmd.commandType, cmd.commandCode, totalTimeoutMs));   // Логируем ошибку
-                    return false;   // Возвращаем false
-                }
-
-                CommandResponse candidate{};   // Полученный ответ будет в этой переменной
-                cli::array<System::Byte>^ rawCandidate = nullptr; // Массив байтов для хранения ответа
-                if (!ReceiveResponse(candidate, socket, connection, static_cast<int>(deadline - now), rawCandidate)) { // Получаем ответ от контроллера
-                    continue;   // Продолжаем ждать ответ
-                }
-
-                if (candidate.commandType != cmd.commandType || candidate.commandCode != cmd.commandCode) { // Если ответ не соответствует команде (тип или код)
-                    String^ hex = "";   // Строка в шестнадцатеричном формате
-                    if (rawCandidate != nullptr && rawCandidate->Length > 0) {
-                        System::Text::StringBuilder^ sb = gcnew System::Text::StringBuilder(rawCandidate->Length * 3);   // Создаём StringBuilder для хранения шестнадцатеричного представления
-                        for (int i = 0; i < rawCandidate->Length; i++) {
-                            if (i != 0) sb->Append(" ");   // Добавляем пробел между байтами
-                            sb->Append(rawCandidate[i].ToString("X2"));   // Добавляем байт в шестнадцатеричном формате
-                        }
-                        hex = sb->ToString();   // Преобразуем StringBuilder в строку
-                    }
-                    GlobalLogger::LogMessage(String::Format(
-                        "Предупреждение: Отброшен ответ, не подходящий текущей команде (ожидалось Type=0x{0:X2}, Code=0x{1:X2}; получено Type=0x{2:X2}, Code=0x{3:X2}; Raw={4})",
-                        cmd.commandType, cmd.commandCode, candidate.commandType, candidate.commandCode, hex));
-                    continue;   // Продолжаем ждать нужный ответ
-                }
-
-                if (isGetDefrostGroup && candidate.status == CmdStatus::OK &&
-                    !MatchesDefrostGroupResponse(cmd, candidate)) {
-                    GlobalLogger::LogMessage(String::Format(
-                        "Предупреждение: Отброшен ответ GET_DEFROST_GROUP без ожидаемой группы {0} и страницы {1}",
-                        (int)cmd.data[0], (int)cmd.data[1]));
-                    continue;
-                }
-
-                response = candidate;   // Устанавливаем полученный ответ
-                break;
-            }
+            // Ожидание привязано к собственному ID и заканчивается ответом, закрытием
+            // формы или сменой соединения. Другие запросы не забирают этот ответ.
+            const UInt64 requestId = GetExchangeRequestId();
+            ++synchronousCommandWaitDepth;
+            try {
+                cli::array<Byte>^ rawResponse = nullptr;
+                if (!ReceiveResponse(response, socket, connection, requestId, rawResponse)) return false;
+            } finally { --synchronousCommandWaitDepth; }
 
         }
         finally {
@@ -1298,8 +1168,8 @@ void ProjectServerW::DataForm::ResetButtonEventPolling() {
     buttonEventsRequestTime=DateTime::MinValue;
 }
 
-/* Опрос очереди не блокирует UI и пропускается при занятой командной линии.
- * Таймаут снимает ожидание, но не удаляет события из RAM контроллера. */
+/* Опрос очереди не блокирует UI. Следующее событие читается после ответа
+ * и подтверждения предыдущего, независимо от длительности доставки. */
 void ProjectServerW::DataForm::PollButtonEvents(Object^,EventArgs^) {
     if (isFormClosingNow || IsDisposed || Disposing || !startupSequenceCompleted ||
         clientSocket==INVALID_SOCKET) return;
@@ -1318,16 +1188,7 @@ void ProjectServerW::DataForm::PollButtonEvents(Object^,EventArgs^) {
             DateTime::Now.Subtract(buttonEventsRequestTime).TotalSeconds < 30)) return;
     }
     if (!unifiedEvents && hasTelemetry && DateTime::Now.Subtract(lastTelemetryTime).TotalMilliseconds<700) return;
-    if (buttonEventsPending) {
-        if (DateTime::Now.Subtract(buttonEventsRequestTime).TotalSeconds < 2) return;
-        buttonEventsPending = false;
-        if (unifiedEvents) {
-            // Отдаём канал очередному SEND_STATE. Его флаг снова разрешит чтение
-            // даже при серии повреждённых ответов GET_EVENT/ACK_EVENT.
-            eventsAvailable = false;
-            return;
-        }
-    }
+    if (buttonEventsPending || synchronousCommandWaitDepth > 0) return;
     if (!System::Threading::Monitor::TryEnter(commandPipelineGate)) return;
     try {
         // Читаем версию вне обработки телеметрии, когда завершён обмен логом.
@@ -1513,32 +1374,22 @@ void ProjectServerW::DataForm::HandleButtonEventsResponse(cli::array<Byte>^ pack
     } finally {System::Threading::Monitor::Exit(commandPipelineGate);}
 }
 
-// Ожидание завершается recv-потоком: UI не нужен для освобождения канала.
+// Передачи сериализованы sendGate. Ожидаемые ответы хранятся независимо по ID.
+// Только доставка принятой телеметрии требует сначала отправить её DATA_OK.
 bool ProjectServerW::DataForm::WaitControllerExchange(int budgetMs) {
-    const ULONGLONG waitDeadline = GetTickCount64() + Math::Max(0, budgetMs);
-    while (true) {
-        int remaining;
+    for (;;) {
         System::Threading::Monitor::Enter(exchangeGate);
         try {
-            if (exchangeCode < 0) return true;
-            const ULONGLONG now = GetTickCount64();
-            if (now >= exchangeDeadline) {
-                GlobalLogger::LogMessage(String::Format(
-                    "Warning: Exchange timeout Type=0x{0:X2}, Code=0x{1:X2}, phase={2}, requestId={3:X16}; waiting stopped",
-                    exchangeType, exchangeCode, exchangePhase, exchangeRequestId));
-                exchangeCode = -1;
-                exchangePhase = 0;
-                exchangeReady->Set();
-                return true;
-            }
-            if (now >= waitDeadline) return false;
-            remaining = static_cast<int>(Math::Min(exchangeDeadline, waitDeadline) - now);
+            if (exchangePhase != 3) return true;
+            if (budgetMs == 0) return false;
         } finally { System::Threading::Monitor::Exit(exchangeGate); }
-        exchangeReady->WaitOne(remaining);
+        if (isFormClosingNow || IsDisposed || Disposing) return false;
+        System::Threading::Thread::Sleep(1); // Короткое ожидание только отправки ACK, без срока жизни ответа.
     }
 }
 
-void ProjectServerW::DataForm::BeginControllerExchange(const Command& cmd, Object^ connection, int timeoutMs) {
+// Регистрируем контекст до send(), чтобы быстрый ответ уже мог найти свой запрос.
+void ProjectServerW::DataForm::BeginControllerExchange(const Command& cmd, Object^ connection) {
     System::Threading::Monitor::Enter(exchangeGate);
     try {
         exchangeRequestId = ++nextRequestId;
@@ -1548,9 +1399,23 @@ void ProjectServerW::DataForm::BeginControllerExchange(const Command& cmd, Objec
         exchangeType = cmd.commandType;
         exchangeGroup = cmd.dataLength > 0 ? cmd.data[0] : -1;
         exchangePage = cmd.dataLength > 1 ? cmd.data[1] : -1;
-        exchangePhase = (cmd.commandType == CmdType::REQUEST && cmd.commandCode == CmdRequest::SEND_STATE) ? 2 : 1;
-        exchangeDeadline = GetTickCount64() + Math::Max(1, timeoutMs);
-        exchangeReady->Reset();
+        exchangePhase = 0;
+        ControllerRequest^ request = gcnew ControllerRequest();
+        request->id = exchangeRequestId;
+        request->connection = connection;
+        request->type = cmd.commandType;
+        request->code = cmd.commandCode;
+        request->group = exchangeGroup;
+        request->page = exchangePage;
+        request->phase = cmd.commandType == CmdType::REQUEST && cmd.commandCode == CmdRequest::SEND_STATE ? 2 : 1;
+        if (cmd.commandType == CmdType::REQUEST && cmd.commandCode == CmdRequest::GET_PROCESS_LOG) {
+            uint64_t parent = 0;
+            if (cmd.dataLength == 8) memcpy(&parent, cmd.data, 8);
+            request->parentId = parent;
+            request->session = logSessionId;
+            if (pendingRow != nullptr) request->rows->Add(pendingRow);
+        }
+        controllerRequests->Add(request->id, request);
     } finally { System::Threading::Monitor::Exit(exchangeGate); }
 }
 
@@ -1567,51 +1432,45 @@ bool ProjectServerW::DataForm::AcceptControllerPacket(cli::array<Byte>^ packet, 
         return false;
     }
     packet = NormalizeControllerResponse(packet);
-    WaitControllerExchange(0); // A late packet cannot extend the deadline.
     System::Threading::Monitor::Enter(exchangeGate);
     try {
-        bool matches = connection == exchangeConnection && exchangeCode >= 0 && requestId == exchangeRequestId;
-        matches = matches && exchangePhase != 3 && packet[0] == exchangeType && packet[1] == exchangeCode;
-        if (matches && exchangePhase == 1 && packet[2] == CmdStatus::OK &&
-            exchangeType == CmdType::REQUEST &&
-            (exchangeCode == CmdRequest::GET_DEFROST_GROUP || exchangeCode == CmdRequest::GET_DEFROST_PARAM))
-            matches = packet[3] >= 2 && packet[4] == exchangeGroup && packet[5] == exchangePage;
-        if (!matches) {
-            LogDiscardedPacket(String::Format(
-                "unsolicited, late or mismatched response (expected Type={0}, Code={1}, phase={2}, requestId={3:X16}, group={4}, page={5})",
-                exchangeType, exchangeCode, exchangePhase, exchangeRequestId, exchangeGroup, exchangePage),
-                ClientIP, wirePacket);
+        ControllerRequest^ request = nullptr;
+        if (!controllerRequests->TryGetValue(requestId, request) || request->connection != connection ||
+            request->reply != nullptr || request->phase == 3 ||
+            packet[0] != request->type || packet[1] != request->code) {
+            LogDiscardedPacket("unknown, already processed or mismatched request ID/connection/type/code", ClientIP, wirePacket);
             return false;
         }
-        pin_ptr<Byte> bytes = &packet[0];
-        CommandResponse parsed{};
-        if (!ParseResponseBuffer(reinterpret_cast<const uint8_t*>(bytes), packet->Length, parsed)) {
-            LogDiscardedPacket("cannot parse normalized response", ClientIP, wirePacket);
+        if (packet[2] == CmdStatus::OK && request->type == CmdType::REQUEST &&
+            (request->code == CmdRequest::GET_DEFROST_GROUP || request->code == CmdRequest::GET_DEFROST_PARAM) &&
+            (packet[3] < 2 || packet[4] != request->group || packet[5] != request->page)) {
+            LogDiscardedPacket("response group or page does not match request ID", ClientIP, wirePacket);
             return false;
         }
-        if (parsed.status != CmdStatus::OK)
-            GlobalLogger::LogMessage(String::Format("Warning: Controller response error Type=0x{0:X2}, Code=0x{1:X2}, status=0x{2:X2}",
-                parsed.commandType, parsed.commandCode, parsed.status));
-        if (exchangePhase == 2 && parsed.status == CmdStatus::OK) {
-            if (parsed.dataLength != 60 && parsed.dataLength != 61) {
+        if (packet[2] == CmdStatus::OK && request->type == CmdType::REQUEST && request->code == CmdRequest::SEND_STATE) {
+            if (packet[3] != 60 && packet[3] != 61) {
                 LogDiscardedPacket("unexpected telemetry payload length (expected 60 or 61)", ClientIP, wirePacket);
                 return false;
             }
-            telemetrySampleId = requestId;
-            exchangePhase = 3; // Worker must send DATA_OK before any other command.
+            request->phase = 3;
+            exchangePhase = 3;
             return true;
         }
-        if (exchangeType == CmdType::REQUEST && exchangeCode == CmdRequest::GET_PROCESS_LOG &&
-            parsed.status == CmdStatus::OK && parsed.dataLength != 113) {
+        if (packet[2] == CmdStatus::OK && request->type == CmdType::REQUEST &&
+            request->code == CmdRequest::GET_PROCESS_LOG && packet[3] != 113) {
             LogDiscardedPacket(String::Format("unexpected GET_PROCESS_LOG payload length (actual={0}, expected=113)",
-                parsed.dataLength), ClientIP, wirePacket);
+                packet[3]), ClientIP, wirePacket);
             return false;
         }
-        if (exchangeType == CmdType::REQUEST && exchangeCode == CmdRequest::GET_PROCESS_LOG) processLogReply = wirePacket;
-        exchangeCode = -1;
-        exchangePhase = 0;
-        exchangeReady->Set();
-        // Продолжение выполняется в UI, где можно сначала дописать лог в его строку.
+        if (packet[2] != CmdStatus::OK)
+            GlobalLogger::LogMessage(String::Format("Warning: Controller response error Type=0x{0:X2}, Code=0x{1:X2}, status=0x{2:X2}, requestId={3:X16}",
+                request->type, request->code, packet[2], requestId));
+        request->reply = wirePacket;
+        request->ready->Set();
+        if (request->type == CmdType::REQUEST && request->code == CmdRequest::GET_PROCESS_LOG)
+            processLogReplies->Enqueue(request);
+        // Завершение старого запроса не изменяет состояние более нового.
+        if (requestId == exchangeRequestId) { exchangeCode = -1; exchangePhase = 0; }
         if (IsHandleCreated && !IsDisposed && !Disposing)
             BeginInvoke(gcnew MethodInvoker(this, &DataForm::SendDeferredTelemetry));
         return true;
@@ -1619,24 +1478,33 @@ bool ProjectServerW::DataForm::AcceptControllerPacket(cli::array<Byte>^ packet, 
 }
 
 bool ProjectServerW::DataForm::PrepareTelemetryAck(Object^ connection, bool accepted) {
+    const UInt64 id = GetExchangeRequestId();
+    telemetrySampleId = id;
+    return PrepareTelemetryAckForRequest(connection, accepted, id);
+}
+
+// Подтверждение использует ID самой телеметрии, даже если уже отправлена другая команда.
+bool ProjectServerW::DataForm::PrepareTelemetryAckForRequest(Object^ connection, bool accepted, UInt64 requestId) {
     System::Threading::Monitor::Enter(exchangeGate);
     try {
-        if (exchangeConnection != connection || exchangeCode != CmdRequest::SEND_STATE ||
-            (exchangePhase != 3 && !(exchangePhase == 2 && !accepted)) || GetTickCount64() >= exchangeDeadline) return false;
-        if (!accepted) { exchangePhase = 2; return true; }
-        exchangeCode = -1;
+        ControllerRequest^ request = nullptr;
+        if (!controllerRequests->TryGetValue(requestId, request) || request->connection != connection ||
+            request->code != CmdRequest::SEND_STATE ||
+            (request->phase != 3 && !(request->phase == 2 && !accepted))) return false;
+        if (!accepted) return true;
+        controllerRequests->Remove(requestId);
         exchangePhase = 0;
-        exchangeReady->Set();
+        if (exchangeRequestId == requestId) exchangeCode = -1;
         return true;
     } finally { System::Threading::Monitor::Exit(exchangeGate); }
 }
 
 void ProjectServerW::DataForm::OnExchangeTimer(Object^, EventArgs^) {
-    // Проверка раз в 100 мс обслуживает также тайм-аут, когда ответа вообще нет.
+    DrainProcessLogResponse();
     if (WaitControllerExchange(0)) SendDeferredTelemetry();
 }
 
-// Повторяет только действительно пропущенный опрос, сохраняя один запрос в работе.
+// Повторяется только отложенный тик. Ожидаемые ответы не приостанавливают периодический опрос.
 void ProjectServerW::DataForm::SendDeferredTelemetry() {
     if (!telemetryRequestDeferred) return;
     if (isFormClosingNow || IsDisposed || Disposing || sendStateTimer == nullptr ||
@@ -1676,8 +1544,6 @@ void ProjectServerW::DataForm::RequestProcessLog() {
     if (!processDataAvailable || pendingRow == nullptr || !startupSequenceCompleted || !WaitControllerExchange(0)) return;
     if (!System::Threading::Monitor::TryEnter(commandPipelineGate)) return;
     try {
-        processLogRow = pendingRow;
-        processLogSession = logSessionId;
         Command cmd = CreateRequestCommand(CmdRequest::GET_PROCESS_LOG);
         cmd.dataLength = 8;
         const uint64_t parentId = telemetrySampleId;
@@ -1686,22 +1552,69 @@ void ProjectServerW::DataForm::RequestProcessLog() {
     } finally { System::Threading::Monitor::Exit(commandPipelineGate); }
 }
 
+// Разбираем все накопленные ответы, включая ответы к уже опубликованным строкам.
 void ProjectServerW::DataForm::DrainProcessLogResponse() {
-    cli::array<Byte>^ packet = nullptr;
-    System::Threading::Monitor::Enter(exchangeGate);
-    try { packet = processLogReply; processLogReply = nullptr; }
-    finally { System::Threading::Monitor::Exit(exchangeGate); }
-    if (packet == nullptr || packet[2] != CmdStatus::OK) return;
-    if (processLogRow == nullptr || processLogRow != pendingRow || processLogSession != logSessionId) {
-        LogDiscardedPacket("process log telemetry row or session no longer matches", ClientIP, packet);
-        return;
+    ControllerRequest^ request;
+    while (processLogReplies->TryDequeue(request)) {
+        auto packet = request->reply == nullptr ? nullptr : NormalizeControllerResponse(request->reply);
+        if (packet != nullptr && packet[2] == CmdStatus::OK) {
+            for each (DataRow^ row in request->rows) {
+                // Clear() отсоединяет старые строки. Их сохранённые копии экспорта остаются доступны.
+                if (row->RowState == DataRowState::Detached && row != pendingRow) continue;
+                const bool current = request->session == logSessionId && request->parentId == telemetrySampleId && row->Table == dataTable;
+                AppendControlLogToRow(packet, packet->Length, row, current);
+            }
+        }
+        CompleteProcessLogRequest(request);
     }
-    packet = NormalizeControllerResponse(packet);
-    packet[0] = 0; packet[1] = 1; // Existing table decoder consumes the logical process payload.
-    pin_ptr<Byte> bytes = &packet[0];
-    const uint16_t crc = CalculateCommandCRC(bytes, packet->Length - 2);
-    packet[packet->Length - 2] = static_cast<Byte>(crc);
-    packet[packet->Length - 1] = static_cast<Byte>(crc >> 8);
-    AppendControlLogToDataRow(packet, packet->Length);
-    processLogRow = nullptr;
+}
+
+// Экспорт ожидает только ответы, относящиеся к его собственным скопированным строкам.
+void ProjectServerW::DataForm::RegisterProcessLogExports(FormExcel::ExcelExportJob^ job,
+    System::Collections::Generic::Dictionary<DataRow^, DataRow^>^ copies) {
+    System::Threading::Monitor::Enter(exchangeGate);
+    try {
+        for each (ControllerRequest^ request in controllerRequests->Values) {
+            if (request->type != CmdType::REQUEST || request->code != CmdRequest::GET_PROCESS_LOG || request->rows->Count == 0) continue;
+            DataRow^ copy = nullptr;
+            if (!copies->TryGetValue(request->rows[0], copy) || copy->RowState == DataRowState::Detached) continue;
+            request->rows->Add(copy);
+            request->exports->Add(job);
+            ++job->pendingProcessResponses;
+        }
+    } finally { System::Threading::Monitor::Exit(exchangeGate); }
+
+}
+
+// Освобождаем связанные экспорты только после обработки именно этого ответа.
+void ProjectServerW::DataForm::CompleteProcessLogRequest(ControllerRequest^ request) {
+    System::Threading::Monitor::Enter(exchangeGate);
+    try { controllerRequests->Remove(request->id); }
+    finally { System::Threading::Monitor::Exit(exchangeGate); }
+    for each (FormExcel::ExcelExportJob^ job in request->exports) {
+        if (--job->pendingProcessResponses == 0 && job->readyToExport) FormExcel::EnqueueExport(job);
+    }
+    request->exports->Clear();
+}
+
+// Разрыв соединения завершает ожидания явно. Неполные экспорты сохраняются с записью причины.
+void ProjectServerW::DataForm::CancelControllerRequests() {
+    auto cancelled = gcnew System::Collections::Generic::List<ControllerRequest^>();
+    System::Threading::Monitor::Enter(exchangeGate);
+    try {
+        for each (ControllerRequest^ request in controllerRequests->Values) {
+            request->ready->Set();
+            cancelled->Add(request);
+        }
+        controllerRequests->Clear();
+        exchangePhase = 0;
+        exchangeCode = -1;
+    } finally { System::Threading::Monitor::Exit(exchangeGate); }
+    for each (ControllerRequest^ request in cancelled) {
+        GlobalLogger::LogMessage(String::Format(L"Предупреждение: запрос завершён при закрытии соединения; Type=0x{0:X2}, Code=0x{1:X2}, requestId={2:X16}, ответ получен={3}",
+            request->type, request->code, request->id, request->reply != nullptr));
+        // Заполнение снимков и выдача экспорта выполняются только UI-потребителем.
+        if (request->reply == nullptr && request->code == CmdRequest::GET_PROCESS_LOG)
+            processLogReplies->Enqueue(request);
+    }
 }

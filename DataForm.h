@@ -1,6 +1,7 @@
-#pragma once
+﻿#pragma once
 #include "Commands.h"   // первым: Command, CommandResponse, DefrostParamValue — полные определения до любых заголовков, использующих их в объявлениях
 #include "SServer.h"
+#include "FormExcel.h"
 
 #include <mutex>
 #include <map>						// Для использования std::map - структуры, сохраняющей соответствие ID и ссылки на форму
@@ -42,6 +43,31 @@ namespace ProjectServerW {
 	public ref class DataForm : public System::Windows::Forms::Form
 	{
 		private:
+
+            // Запрос живёт до ответа или смены соединения. Возраст запроса не влияет на приём.
+            ref class ControllerRequest sealed {
+            public:
+                System::UInt64 id, parentId;
+                System::Object^ connection;
+                int type, code, group, page, phase;
+                cli::array<System::Byte>^ reply;
+                System::Threading::ManualResetEvent^ ready;
+                System::Guid session;
+                System::Collections::Generic::List<System::Data::DataRow^>^ rows;
+                System::Collections::Generic::List<FormExcel::ExcelExportJob^>^ exports;
+                ControllerRequest() {
+                    ready = gcnew System::Threading::ManualResetEvent(false);
+                    rows = gcnew System::Collections::Generic::List<System::Data::DataRow^>();
+                    exports = gcnew System::Collections::Generic::List<FormExcel::ExcelExportJob^>();
+                }
+            };
+            System::Collections::Generic::Dictionary<System::UInt64, ControllerRequest^>^ controllerRequests;
+            System::Collections::Concurrent::ConcurrentQueue<ControllerRequest^>^ processLogReplies;
+            int synchronousCommandWaitDepth = 0;
+            void CancelControllerRequests();
+            void RegisterProcessLogExports(FormExcel::ExcelExportJob^ job,
+                System::Collections::Generic::Dictionary<System::Data::DataRow^, System::Data::DataRow^>^ copies);
+            void CompleteProcessLogRequest(ControllerRequest^ request);
 			// Критично: нужно для корректной остановки/ожидания потока формы, когда форма закрывается сама (например, по таймауту).
 			System::String^ formGuid;
 
@@ -51,7 +77,6 @@ namespace ProjectServerW {
 		// Причина: при нескольких устройствах общий static-буфер приводит к перемешиванию ответов между формами.
 		System::Object^ socketStateGate;
 		System::Object^ commandConnection;
-		System::Collections::Concurrent::ConcurrentQueue<System::Tuple<System::Object^, cli::array<System::Byte>^>^>^ responseQueue;
 		private: System::Windows::Forms::Label^ Label_Commands;
 		private: System::Windows::Forms::Label^ label_Commands_Info;
 		private: System::Windows::Forms::Button^ button_RESET;
@@ -121,7 +146,7 @@ namespace ProjectServerW {
 
 
 
-			System::Threading::Semaphore^ responseAvailable;
+
 			// Previous tab for tabControl1 (used when leaving tabPage3 to ask save)
 			System::Windows::Forms::TabPage^ tabControl1PrevTab;
 			bool dataGridView1Dirty;  // true if dataGridView1 was edited and not saved
@@ -225,19 +250,21 @@ namespace ProjectServerW {
             bool unifiedEvents, eventsAvailable, moreEventsAfterAck;
             bool extendedButtonEvents = false; // Возможность расширенных кодов кнопок из SEND_STATE.
             System::Object^ exchangeGate;
-            System::Threading::ManualResetEvent^ exchangeReady;
             System::Object^ exchangeConnection;
-            System::UInt64 exchangeDeadline;
             int exchangeCode;
             int exchangeType, exchangeGroup, exchangePage, exchangePhase;
             System::UInt64 exchangeRequestId, nextRequestId, telemetrySampleId;
             bool processDataAvailable;
-            System::Data::DataRow^ processLogRow;
-            System::Guid processLogSession;
-            cli::array<System::Byte>^ processLogReply;
             void RequestProcessLog();
             void DrainProcessLogResponse();
-            void BeginControllerExchange(const ::Command& cmd, System::Object^ connection, int timeoutMs);
+            void BeginControllerExchange(const ::Command& cmd, System::Object^ connection);
+        public:
+            bool PrepareTelemetryAckForRequest(System::Object^ connection, bool accepted, System::UInt64 requestId);
+            void DeliverTelemetry(cli::array<System::Byte>^ packet, int size, int port,
+                System::UInt64 socket, System::Object^ connection, System::UInt64 requestId);
+        private:
+            void AppendControlLogToRow(cli::array<System::Byte>^ packet, int size,
+                System::Data::DataRow^ target, bool updateState);
             void OnExchangeTimer(System::Object^ sender, System::EventArgs^ e);
             bool telemetryRequestDeferred = false; // Один отложенный опрос независимо от числа пропущенных тиков.
             void SendDeferredTelemetry();
@@ -376,7 +403,8 @@ namespace ProjectServerW {
 			{
 				socketStateGate = gcnew System::Object();
                 exchangeGate = gcnew System::Object();
-                exchangeReady = gcnew System::Threading::ManualResetEvent(true);
+                controllerRequests = gcnew System::Collections::Generic::Dictionary<System::UInt64, ControllerRequest^>();
+                processLogReplies = gcnew System::Collections::Concurrent::ConcurrentQueue<ControllerRequest^>();
                 exchangeCode = -1;
                 nextRequestId = System::BitConverter::ToUInt64(System::Guid::NewGuid().ToByteArray(), 0);
                 InitializeComponent();
@@ -439,8 +467,7 @@ namespace ProjectServerW {
 				paramsLoadedFromDevice = false;
 				startupSequenceCompleted = false;
 				// Критично: recv()-поток не должен упираться в SemaphoreFullException при Release().
-				responseQueue = gcnew System::Collections::Concurrent::ConcurrentQueue<System::Tuple<System::Object^, cli::array<System::Byte>^>^>();
-				responseAvailable = gcnew System::Threading::Semaphore(0, System::Int32::MaxValue);
+
 				hasTelemetry = false;
 				inactivityCloseRequested = false;
 				lastTelemetryTime = DateTime::MinValue;
@@ -1808,7 +1835,8 @@ private: System::ComponentModel::IContainer^ components;
 		
 		// Методы для обработки ответов от контроллера
 			void EnqueueResponse(cli::array<System::Byte>^ response, SOCKET sourceSocket, System::Object^ connection);
-			bool ReceiveResponse(::CommandResponse& response, SOCKET socket, System::Object^ connection, int timeoutMs, cli::array<System::Byte>^% rawResponse);
+			bool ReceiveResponse(::CommandResponse& response, SOCKET socket, System::Object^ connection,
+                System::UInt64 requestId, cli::array<System::Byte>^% rawResponse);
 			void ProcessResponse(const ::CommandResponse& response); // Обработка полученного ответа
 			void RestoreLabelCommandsColor(System::Object^ sender, System::EventArgs^ e); // Восстановление цвета Label_Commands
 			bool SendCommandAndWaitResponse(const ::Command& cmd, ::CommandResponse& response, System::String^ commandName); // Отправка команды и ожидание ответа с именем

@@ -1,4 +1,4 @@
-#include "PacketQueueProcessor.h"
+﻿#include "PacketQueueProcessor.h"
 #include "ReceivedPacketLog.h"
 
 #include "Commands.h"
@@ -96,7 +96,7 @@ namespace ProjectServerW {
 		}
 	}
 
-	bool PacketQueueProcessor::TrySendTelemetryAck(SOCKET socket, uint8_t code, DataForm^ form, System::Object^ connection)
+	bool PacketQueueProcessor::TrySendTelemetryAck(SOCKET socket, uint8_t code, DataForm^ form, System::Object^ connection, System::UInt64 requestId)
 	{
 		Command ackCmd = CreateTelemetryAckCommand(code);
 		uint8_t ackBuffer[MAX_COMMAND_SIZE];
@@ -114,8 +114,8 @@ namespace ProjectServerW {
 			Monitor::Enter(sendGate);
 			try {
                 if (connection == nullptr || form->GetCommandConnection(socket) != connection ||
-                    !form->PrepareTelemetryAck(connection, code == CmdTelemetry::DATA_OK)) return false;
-                ackSize = BuildRequestBuffer(ackCmd, form->GetExchangeRequestId(), ackBuffer, sizeof(ackBuffer));
+                    !form->PrepareTelemetryAckForRequest(connection, code == CmdTelemetry::DATA_OK, requestId)) return false;
+                ackSize = BuildRequestBuffer(ackCmd, requestId, ackBuffer, sizeof(ackBuffer));
                 if (!ackSize) return false;
                 const bool sent = SocketTransport::SendAll(socket, reinterpret_cast<const char*>(ackBuffer), static_cast<int>(ackSize));
                 if (!sent) {
@@ -257,15 +257,16 @@ namespace ProjectServerW {
 
                     LogDiscardedPacket("telemetry CRC mismatch; requesting retry", item->clientIP, wirePacket);
 					guard.lastBadFrame = frameBytes;	// Обновляем последний кадр с битым CRC.
-					TrySendTelemetryAck(clientSock, CmdTelemetry::DATA_FALSE, sourceForm, item->connection);	// Отправляем DATA_FALSE, будем ждать повторный пакет
+					TrySendTelemetryAck(clientSock, CmdTelemetry::DATA_FALSE, sourceForm, item->connection, BitConverter::ToUInt64(item->packet, 4));	// Отправляем DATA_FALSE, будем ждать повторный пакет
 					continue;
 				}
 
-				if (!sourceForm->AcceptControllerPacket(item->packet, item->connection)) continue;
+				const UInt64 telemetryId = BitConverter::ToUInt64(item->packet, 4);
+                if (!sourceForm->AcceptControllerPacket(item->packet, item->connection)) continue;
                     item->packet = sourceForm->NormalizeControllerResponse(item->packet);
                     item->size = item->packet->Length;
 				guard.lastBadFrame.clear();	// Очищаем состояние дубликата.
-				TrySendTelemetryAck(clientSock, CmdTelemetry::DATA_OK, sourceForm, item->connection);	// Отправляем DATA_OK.
+				TrySendTelemetryAck(clientSock, CmdTelemetry::DATA_OK, sourceForm, item->connection, telemetryId);	// Отправляем DATA_OK.
 
 				/* ОБРАБАТЫВАЕМ ПАКЕТ ТЕЛЕМЕТРИИ ------------------------------------------------------------
 				ДОСТАВЛЯЕМ В UI
@@ -288,8 +289,8 @@ namespace ProjectServerW {
 					continue;
 				}
 				form->BeginInvoke(
-					gcnew Action<cli::array<System::Byte>^, int, int, System::UInt64, System::Object^>(form, &DataForm::AddDataToTableThreadSafe),
-					item->packet, item->size, item->port, static_cast<System::UInt64>(clientSock), item->connection);
+					gcnew Action<cli::array<System::Byte>^, int, int, System::UInt64, System::Object^, System::UInt64>(form, &DataForm::DeliverTelemetry),
+					item->packet, item->size, item->port, static_cast<System::UInt64>(clientSock), item->connection, telemetryId);
 			}
 		}
 	}
@@ -380,7 +381,12 @@ namespace ProjectServerW {
                 BeginInvoke(gcnew MethodInvoker(this, &DataForm::DrainProcessLogResponse));
             return;
         }
-        if (response[0] == CmdType::REQUEST && response[1] == CmdRequest::SEND_STATE) return;
+        if (response[0] == CmdType::REQUEST && response[1] == CmdRequest::SEND_STATE) {
+            Monitor::Enter(exchangeGate);
+            try { controllerRequests->Remove(BitConverter::ToUInt64(wirePacket, 4)); }
+            finally { Monitor::Exit(exchangeGate); }
+            return;
+        }
 		// Критично: метод должен быть строго O(1), потому что вызывается из recv()-цикла.
         // Ответ GET_SENSOR_DIAG не относится к синхронной очереди обычных команд.
         // Передаём массив в UI через BeginInvoke без ожидания: сетевой поток продолжит
@@ -393,6 +399,9 @@ namespace ProjectServerW {
             if (!IsDisposed && !Disposing && IsHandleCreated)
                 BeginInvoke(gcnew Action<cli::array<System::Byte>^, System::UInt64, System::Object^>(this, &DataForm::HandleBackgroundResponse), wirePacket, static_cast<System::UInt64>(sourceSocket), connection);
             else LogDiscardedPacket("event response receiver form unavailable", ClientIP, wirePacket);
+            Monitor::Enter(exchangeGate);
+            try { controllerRequests->Remove(BitConverter::ToUInt64(wirePacket, 4)); }
+            finally { Monitor::Exit(exchangeGate); }
             return;
         }
         if (response->Length >= 6 && response[0] == CmdType::REQUEST &&
@@ -400,50 +409,37 @@ namespace ProjectServerW {
             if (!IsDisposed && !Disposing && IsHandleCreated)
                 BeginInvoke(gcnew Action<cli::array<System::Byte>^, System::UInt64, System::Object^>(this, &DataForm::HandleBackgroundResponse), wirePacket, static_cast<System::UInt64>(sourceSocket), connection);
             else LogDiscardedPacket("diagnostic response receiver form unavailable", ClientIP, wirePacket);
-            // Не выдаём семафор responseAvailable: иначе ожидающая обычная команда
-            // получит диагностический ответ вместо собственного и отбросит его.
+            Monitor::Enter(exchangeGate);
+            try { controllerRequests->Remove(BitConverter::ToUInt64(wirePacket, 4)); }
+            finally { Monitor::Exit(exchangeGate); }
             return;
         }
-		responseQueue->Enqueue(gcnew System::Tuple<System::Object^, cli::array<System::Byte>^>(connection, response));
-		responseAvailable->Release();	// Увеличиваем счётчик семафора, чтобы один из ожидающих WaitOne() прошёл.
-	}
+        // Синхронный получатель найдёт готовый ответ в записи своего ID.
+    }
 
-	bool DataForm::ReceiveResponse(CommandResponse& response, SOCKET socket, System::Object^ connection, int timeoutMs, cli::array<System::Byte>^% rawResponse)
-	{
-		if (GetCommandConnection(socket) != connection || !responseAvailable->WaitOne(timeoutMs)) {
-			return false;
-		}
+    // Короткое ожидание служит только для уступки CPU. Оно не удаляет запрос.
+    bool DataForm::ReceiveResponse(CommandResponse& response, SOCKET socket, Object^ connection,
+        UInt64 requestId, cli::array<Byte>^% rawResponse) {
+        ControllerRequest^ request = nullptr;
+        Monitor::Enter(exchangeGate);
+        try { controllerRequests->TryGetValue(requestId, request); }
+        finally { Monitor::Exit(exchangeGate); }
+        if (request == nullptr) return false;
+        while (!isFormClosingNow && !IsDisposed && !Disposing && GetCommandConnection(socket) == connection) {
+            if (request->ready->WaitOne(20)) break;
+            // Сохраняем работу окна при длительном ожидании параметров или подтверждения.
+            if (!InvokeRequired) Application::DoEvents();
+        }
+        if (request->reply == nullptr || GetCommandConnection(socket) != connection) return false;
+        rawResponse = NormalizeControllerResponse(request->reply);
+        pin_ptr<Byte> bytes = &rawResponse[0];
+        const bool ok = ParseResponseBuffer(bytes, rawResponse->Length, response);
+        Monitor::Enter(exchangeGate);
+        try { controllerRequests->Remove(requestId); }
+        finally { Monitor::Exit(exchangeGate); }
+        return ok;
+    }
 
-		System::Tuple<System::Object^, cli::array<System::Byte>^>^ queued;
-		if (!responseQueue->TryDequeue(queued) || queued->Item1 != connection ||
-			GetCommandConnection(socket) != connection) {
-			return false;
-		}
-		cli::array<System::Byte>^ responseBuffer = queued->Item2;
-
-		if (responseBuffer->Length <= 0 || responseBuffer->Length > static_cast<int>(MAX_COMMAND_SIZE)) {	// Если размер пакета некорректный, пропускаем.
-			// Why: this buffer is already removed from the queue; log it to explain why it was dropped.
-			GlobalLogger::LogMessage(String::Format(
-				"Предупреждение: отбрасываем некорректный ответный пакет (len={0})", responseBuffer->Length));
-			return false;
-		}
-
-		uint8_t buffer[MAX_COMMAND_SIZE];	// Буфер для ответа.
-		pin_ptr<System::Byte> pinnedBuffer = &responseBuffer[0];	// Получение указателя на пакет в виде uint8_t*.
-		memcpy(buffer, pinnedBuffer, responseBuffer->Length);	// Копирование данных из пакета в буфер.
-
-		rawResponse = responseBuffer;	// Сохранение пакета в rawResponse.
-
-		// Разбор пакета ответа.
-		const bool ok = ParseResponseBuffer(buffer, static_cast<size_t>(responseBuffer->Length), response);	// Разбор пакета ответа.
-		if (!ok) {	// Если разбор не удался, логируем предупреждение и пропускаем.
-			GlobalLogger::LogMessage(String::Format(
-				"Предупреждение: отбрасываем неразборный ответный пакет (len={0}): {1}",
-				responseBuffer->Length,
-				gcnew String(BytesToHex(buffer, responseBuffer->Length).c_str())));
-		}
-		return ok;	// Возвращаем результат разбора.
-	}
 
 
 }

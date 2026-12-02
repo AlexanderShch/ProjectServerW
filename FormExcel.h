@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 namespace ProjectServerW {
 
@@ -25,6 +25,8 @@ namespace ProjectServerW {
 			bool restartAfterExport;
             bool completesCycle;
             System::Guid sessionId;
+            bool readyToExport; // Все остальные снимки задания уже подготовлены.
+            int pendingProcessResponses; // Снимок передаётся Excel только после заполнения ожидаемых ответов.
 		};
 
 		static void EnqueueExport(ExcelExportJob^ job);
